@@ -1,10 +1,38 @@
 {
   "name": "spark-bridge",
   "version": "0.22.4",
-  "description": "Lightweight PC bridge for AI agents (screen, input, terminal) with free public tunnel",
-  "scripts": {
-    "tauri": "tauri"
+  "description": "Lightweight PC bridge for AI agents (screen, input, terminal) with free public tunnel and CLI",
+  "bin": {
+    "spark-bridge": "./bin/spark-bridge.js"
   },
+  "files": [
+    "bin/",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "tauri": "tauri",
+    "cli": "node bin/spark-bridge.js",
+    "prepublishOnly": "node --check bin/spark-bridge.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Pedro21062014/spark-bridge.git"
+  },
+  "homepage": "https://github.com/Pedro21062014/spark-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/Pedro21062014/spark-bridge/issues"
+  },
+  "keywords": [
+    "spark-bridge",
+    "mcp",
+    "cli",
+    "ai-agent",
+    "remote-control",
+    "automation"
+  ],
   "devDependencies": {
     "@tauri-apps/cli": "^2.1.0"
   }

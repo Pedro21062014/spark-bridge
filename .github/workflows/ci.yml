@@ -47,8 +47,10 @@ jobs:
           npm install
           npx tauri icon src-tauri/icons/icon.png
 
-      - name: Check frontend JS syntax
-        run: node --check ui/app.js
+      - name: Check frontend & CLI JS syntax
+        run: |
+          node --check ui/app.js
+          node --check bin/spark-bridge.js
 
       - name: Cargo check
         working-directory: src-tauri

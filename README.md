@@ -371,6 +371,52 @@ spark-bridge/
 
 ---
 
+## ⌨️ CLI (`spark-bridge`)
+
+O repositório também inclui uma CLI em Node.js (sem dependências externas de runtime, Node 18+) para interagir com o Spark Bridge via REST e MCP.
+
+```bash
+# Uso direto via npx
+npx spark-bridge --help
+
+# Ou instalação global
+npm install -g spark-bridge
+```
+
+### Exemplos
+
+```bash
+# Salva URL e token (extrai o token automaticamente se vier na URL /mcp?token=...)
+spark-bridge config set --url "https://SEU-TUNEL.trycloudflare.com/mcp?token=sb_SEU_TOKEN"
+
+# Status e informações da tela
+spark-bridge health
+spark-bridge info
+spark-bridge screen -o tela.jpg
+spark-bridge ocr
+
+# Controle de terminal, mouse, teclado e clipboard
+spark-bridge exec ls -la
+spark-bridge mouse move 500 300
+spark-bridge mouse click 500 300 --button left
+spark-bridge mouse scroll --dy -3
+spark-bridge mouse drag 100 100 400 300
+spark-bridge type "olá mundo"
+spark-bridge key s --mod ctrl
+spark-bridge clipboard read
+spark-bridge clipboard write "texto copiado"
+spark-bridge open https://example.com
+
+# MCP
+spark-bridge mcp test
+spark-bridge mcp tools
+spark-bridge mcp call screen_ascii
+```
+
+Também é possível passar `--url`, `--token` e `--json` por comando, ou usar as variáveis de ambiente `SPARK_BRIDGE_URL` e `SPARK_BRIDGE_TOKEN`.
+
+---
+
 ## 📦 Release
 
 As releases são criadas pelo workflow **Build & Release Spark Bridge** (`.github/workflows/release.yml`) a partir de tags `v*`:
@@ -386,7 +432,9 @@ git push origin v0.21.0
 
 O workflow compila para Linux, Windows e macOS e publica os instaladores na aba Releases. Também é possível rodar manualmente em **Actions → Build & Release Spark Bridge → Run workflow** informando a tag.
 
-O workflow **CI** (`.github/workflows/ci.yml`) roda a cada push/PR na `main`: `cargo check`, `cargo test` (teste MCP) e verificação de sintaxe do frontend.
+O workflow **Publish to NPM** (`.github/workflows/npm-publish.yml`) também dispara em tags `v*` (ou manualmente via `workflow_dispatch`, com opção de `dry_run`), valida a sintaxe da CLI e a correspondência entre a tag e a versão do `package.json`, e publica o pacote no npm usando o secret `NPM_TOKEN` configurado no repositório.
+
+O workflow **CI** (`.github/workflows/ci.yml`) roda a cada push/PR na `main`: `cargo check`, `cargo test` (teste MCP) e verificação de sintaxe do frontend e da CLI.
 
 ---
 
