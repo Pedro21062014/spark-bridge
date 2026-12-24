@@ -371,49 +371,46 @@ spark-bridge/
 
 ---
 
-## ⌨️ CLI (`spark-bridge`)
+## ⌨️ CLI (`spark-bridge-cli`)
 
-O repositório também inclui uma CLI em Node.js (sem dependências externas de runtime, Node 18+) para interagir com o Spark Bridge via REST e MCP.
+A CLI é feita para **você** iniciar a conexão, configurar o túnel, gerenciar porta/token e gerar as configs prontas para seus clientes MCP — direto no terminal.
 
 ```bash
 # Uso direto via npx
-npx spark-bridge-cli --help
+npx spark-bridge-cli
 
 # Ou instalação global
 npm install -g spark-bridge-cli
+spark-bridge
 ```
 
-### Exemplos
+Ao digitar `spark-bridge` sem argumentos, ela exibe o banner com o raio e abre um **menu interativo** com o status atual e opções para gerenciar tudo.
+
+### Comandos diretos
 
 ```bash
-# Salva URL e token (extrai o token automaticamente se vier na URL /mcp?token=...)
-spark-bridge config set --url "https://SEU-TUNEL.trycloudflare.com/mcp?token=sb_SEU_TOKEN"
+# Iniciar / parar / ver status da conexão
+spark-bridge start
+spark-bridge start -d              # mantém o túnel em segundo plano
+spark-bridge status
+spark-bridge stop
 
-# Status e informações da tela
-spark-bridge health
-spark-bridge info
-spark-bridge screen -o tela.jpg
-spark-bridge ocr
+# Configurar túnel (Cloudflare grátis ou ngrok com domínio fixo)
+spark-bridge tunnel cloudflare
+spark-bridge tunnel ngrok --authtoken SEU_TOKEN --domain meu.ngrok-free.app
+spark-bridge tunnel show
 
-# Controle de terminal, mouse, teclado e clipboard
-spark-bridge exec ls -la
-spark-bridge mouse move 500 300
-spark-bridge mouse click 500 300 --button left
-spark-bridge mouse scroll --dy -3
-spark-bridge mouse drag 100 100 400 300
-spark-bridge type "olá mundo"
-spark-bridge key s --mod ctrl
-spark-bridge clipboard read
-spark-bridge clipboard write "texto copiado"
-spark-bridge open https://example.com
+# Porta e token
+spark-bridge port 4891
+spark-bridge token new
+spark-bridge token set sb_SEU_TOKEN
+spark-bridge token show --reveal
 
-# MCP
-spark-bridge mcp test
-spark-bridge mcp tools
-spark-bridge mcp call screen_ascii
+# Configs prontas para clientes MCP e diagnóstico
+spark-bridge configs cursor        # claude | cursor | vscode | gemini | all
+spark-bridge doctor
+spark-bridge open-app
 ```
-
-Também é possível passar `--url`, `--token` e `--json` por comando, ou usar as variáveis de ambiente `SPARK_BRIDGE_URL` e `SPARK_BRIDGE_TOKEN`.
 
 ---
 
