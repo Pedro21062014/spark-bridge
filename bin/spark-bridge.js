@@ -3,6 +3,7 @@
 
 const crypto = require("node:crypto");
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const readline = require("node:readline");
@@ -13,6 +14,8 @@ const DATA_DIR = path.join(os.homedir(), ".spark-bridge");
 const BIN_DIR = path.join(DATA_DIR, "bin");
 const CONFIG_PATH = path.join(DATA_DIR, "config.json");
 const STATE_PATH = path.join(DATA_DIR, "state.json");
+const TUNNEL_LOG_PATH = path.join(DATA_DIR, "tunnel.log");
+const SERVER_LOG_PATH = path.join(DATA_DIR, "server.log");
 const DEFAULT_PORT = 4891;
 const RELEASES_URL = "https://github.com/Pedro21062014/spark-bridge/releases";
 
@@ -364,66 +367,431 @@ async function ensureTunnelBinary(name) {
   return localBin;
 }
 
+// ---------- Servidor local embutido (fallback quando o app desktop não está aberto) ----------
+
+function readTailLines(filePath, maxLines = 8) {
+  try {
+    if (!fs.existsSync(filePath)) return "(sem logs)";
+    const content = fs.readFileSync(filePath, "utf8").trim();
+    if (!content) return "(sem logs)";
+    const lines = content.split(/\r?\n/).filter(Boolean);
+    return lines.slice(-maxLines).join(" | ");
+  } catch {
+    return "(sem logs)";
+  }
+}
+
+function runShellCommand(command, cwd) {
+  return new Promise((resolve) => {
+    const shell = process.platform === "win32" ? "cmd.exe" : "/bin/sh";
+    const shellArgs = process.platform === "win32" ? ["/C", command] : ["-c", command];
+    const child = spawn(shell, shellArgs, {
+      cwd: cwd || process.cwd(),
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (d) => {
+      stdout += d.toString("utf8");
+    });
+    child.stderr.on("data", (d) => {
+      stderr += d.toString("utf8");
+    });
+    child.on("error", (err) => {
+      resolve({ stdout, stderr: stderr + err.message, exit_code: -1 });
+    });
+    child.on("close", (code) => {
+      resolve({ stdout, stderr, exit_code: typeof code === "number" ? code : -1 });
+    });
+  });
+}
+
+function openExternalUrl(targetUrl) {
+  const parsed = new URL(targetUrl);
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new Error("Apenas URLs http/https são permitidas.");
+  }
+  if (process.platform === "win32") {
+    const child = spawn("cmd.exe", ["/C", "start", "", parsed.toString()], {
+      detached: true,
+      stdio: "ignore",
+      windowsHide: true,
+    });
+    child.unref();
+  } else if (process.platform === "darwin") {
+    const child = spawn("open", [parsed.toString()], { detached: true, stdio: "ignore" });
+    child.unref();
+  } else {
+    const child = spawn("xdg-open", [parsed.toString()], { detached: true, stdio: "ignore" });
+    child.unref();
+  }
+}
+
+function extractRequestToken(req, urlObj) {
+  const auth = String(req.headers.authorization || "");
+  if (auth.toLowerCase().startsWith("bearer ")) {
+    return auth.slice(7).trim();
+  }
+  const apiKey = req.headers["x-api-key"];
+  if (typeof apiKey === "string" && apiKey.trim()) {
+    return apiKey.trim();
+  }
+  const qToken = urlObj.searchParams.get("token");
+  return qToken ? qToken.trim() : "";
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk.toString("utf8");
+      if (raw.length > 5 * 1024 * 1024) {
+        reject(new Error("Payload muito grande"));
+        req.destroy();
+      }
+    });
+    req.on("end", () => {
+      if (!raw.trim()) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error("JSON inválido"));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJson(res, status, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Api-Key, Mcp-Session-Id, Accept",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Expose-Headers": "Mcp-Session-Id",
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+const CLI_MCP_TOOLS = [
+  {
+    name: "terminal_exec",
+    description: "Executa um comando no terminal do PC e retorna stdout, stderr e exit_code.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        command: { type: "string", description: "Comando a executar" },
+        cwd: { type: "string", description: "Diretório de trabalho opcional" },
+      },
+      required: ["command"],
+    },
+  },
+  {
+    name: "open_url",
+    description: "Abre uma URL http(s) no navegador padrão do PC.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        url: { type: "string", description: "URL http(s)" },
+      },
+      required: ["url"],
+    },
+  },
+  {
+    name: "wait",
+    description: "Aguarda N milissegundos (máx. 30000).",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ms: { type: "number", description: "Tempo em ms" },
+      },
+      required: ["ms"],
+    },
+  },
+];
+
+async function runLocalServer(port, token) {
+  const server = http.createServer(async (req, res) => {
+    const urlObj = new URL(req.url || "/", `http://127.0.0.1:${port}`);
+    const pathname = urlObj.pathname;
+
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Api-Key, Mcp-Session-Id, Accept",
+        "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+        "Access-Control-Expose-Headers": "Mcp-Session-Id",
+      });
+      res.end();
+      return;
+    }
+
+    if (req.method === "GET" && pathname === "/health") {
+      sendJson(res, 200, {
+        status: "ok",
+        version: PKG.version,
+        mode: "cli",
+      });
+      return;
+    }
+
+    // Verifica autenticação para rotas protegidas
+    if (token) {
+      const provided = extractRequestToken(req, urlObj);
+      if (provided !== token) {
+        sendJson(res, 401, { error: "Unauthorized: token inválido ou ausente" });
+        return;
+      }
+    }
+
+    try {
+      if (req.method === "POST" && pathname === "/terminal/exec") {
+        const body = await readJsonBody(req);
+        if (!body.command || typeof body.command !== "string") {
+          sendJson(res, 400, { error: "Campo 'command' obrigatório" });
+          return;
+        }
+        const out = await runShellCommand(body.command, body.cwd);
+        sendJson(res, 200, out);
+        return;
+      }
+
+      if (req.method === "POST" && pathname === "/open-url") {
+        const body = await readJsonBody(req);
+        if (!body.url || typeof body.url !== "string") {
+          sendJson(res, 400, { error: "Campo 'url' obrigatório" });
+          return;
+        }
+        openExternalUrl(body.url);
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+
+      if (pathname === "/mcp" || (pathname === "/" && req.method === "POST")) {
+        if (req.method === "DELETE") {
+          res.writeHead(204, { "Access-Control-Allow-Origin": "*" });
+          res.end();
+          return;
+        }
+        if (req.method === "GET") {
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+            "Access-Control-Allow-Origin": "*",
+          });
+          res.write(": connected\n\n");
+          const keepAlive = setInterval(() => {
+            res.write(": ping\n\n");
+          }, 25000);
+          req.on("close", () => clearInterval(keepAlive));
+          return;
+        }
+        if (req.method === "POST") {
+          const msg = await readJsonBody(req);
+          const sessionId = req.headers["mcp-session-id"] || crypto.randomUUID();
+          const method = msg.method || "";
+          const id = msg.id;
+
+          if (method.startsWith("notifications/")) {
+            res.writeHead(202, {
+              "Access-Control-Allow-Origin": "*",
+              "Mcp-Session-Id": String(sessionId),
+            });
+            res.end();
+            return;
+          }
+
+          if (method === "initialize") {
+            sendJson(
+              res,
+              200,
+              {
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  protocolVersion: "2025-03-26",
+                  capabilities: { tools: {} },
+                  serverInfo: { name: "spark-bridge-cli", version: PKG.version },
+                },
+              },
+              { "Mcp-Session-Id": String(sessionId) }
+            );
+            return;
+          }
+
+          if (method === "ping") {
+            sendJson(res, 200, { jsonrpc: "2.0", id, result: {} }, { "Mcp-Session-Id": String(sessionId) });
+            return;
+          }
+
+          if (method === "tools/list") {
+            sendJson(
+              res,
+              200,
+              { jsonrpc: "2.0", id, result: { tools: CLI_MCP_TOOLS } },
+              { "Mcp-Session-Id": String(sessionId) }
+            );
+            return;
+          }
+
+          if (method === "resources/list") {
+            sendJson(res, 200, { jsonrpc: "2.0", id, result: { resources: [] } });
+            return;
+          }
+
+          if (method === "prompts/list") {
+            sendJson(res, 200, { jsonrpc: "2.0", id, result: { prompts: [] } });
+            return;
+          }
+
+          if (method === "tools/call") {
+            const name = msg.params?.name;
+            const args = msg.params?.arguments || {};
+            if (name === "terminal_exec") {
+              const out = await runShellCommand(String(args.command || ""), args.cwd);
+              sendJson(res, 200, {
+                jsonrpc: "2.0",
+                id,
+                result: {
+                  content: [{ type: "text", text: JSON.stringify(out, null, 2) }],
+                  isError: out.exit_code !== 0,
+                },
+              });
+              return;
+            }
+            if (name === "open_url") {
+              openExternalUrl(String(args.url || ""));
+              sendJson(res, 200, {
+                jsonrpc: "2.0",
+                id,
+                result: { content: [{ type: "text", text: `URL aberta: ${args.url}` }] },
+              });
+              return;
+            }
+            if (name === "wait") {
+              const ms = Math.min(Math.max(Number(args.ms) || 0, 0), 30000);
+              await sleep(ms);
+              sendJson(res, 200, {
+                jsonrpc: "2.0",
+                id,
+                result: { content: [{ type: "text", text: `Aguardou ${ms}ms` }] },
+              });
+              return;
+            }
+            sendJson(res, 200, {
+              jsonrpc: "2.0",
+              id,
+              error: { code: -32601, message: `Ferramenta desconhecida: ${name}` },
+            });
+            return;
+          }
+
+          sendJson(res, 200, {
+            jsonrpc: "2.0",
+            id,
+            error: { code: -32601, message: `Método não suportado: ${method}` },
+          });
+          return;
+        }
+      }
+
+      sendJson(res, 404, { error: `Rota não encontrada: ${pathname}` });
+    } catch (err) {
+      sendJson(res, 500, { error: err.message });
+    }
+  });
+
+  await new Promise((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, "127.0.0.1", resolve);
+  });
+
+  process.stdout.write(`Spark Bridge local server online em http://127.0.0.1:${port}\n`);
+
+  const shutdown = () => {
+    server.close(() => process.exit(0));
+    setTimeout(() => process.exit(0), 2000).unref();
+  };
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+
+  // Mantém o processo vivo
+  await new Promise(() => {});
+}
+
+async function startLocalServerProcess(port, token) {
+  ensureDir(DATA_DIR);
+  const logFd = fs.openSync(SERVER_LOG_PATH, "w");
+  const args = [__filename, "__server", "--port", String(port)];
+  if (token) args.push("--token", token);
+
+  const child = spawn(process.execPath, args, {
+    detached: true,
+    stdio: ["ignore", logFd, logFd],
+    windowsHide: true,
+  });
+  fs.closeSync(logFd);
+  child.unref();
+
+  const health = await waitForHealth(`http://127.0.0.1:${port}`, 20, 250);
+  if (!health) {
+    try {
+      process.kill(child.pid);
+    } catch {
+      // Ignora
+    }
+    throw new Error(
+      `Falha ao iniciar servidor local na porta ${port}. Logs: ${readTailLines(SERVER_LOG_PATH)}`
+    );
+  }
+  return { pid: child.pid, health };
+}
+
 // ---------- Início / Parada da conexão ----------
 
 async function startCloudflaredTunnel(binPath, port) {
-  return new Promise((resolve, reject) => {
-    const child = spawn(binPath, ["tunnel", "--url", `http://127.0.0.1:${port}`], {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-
-    const re = /https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/;
-    let settled = false;
-    const recentLogs = [];
-
-    const timer = setTimeout(() => {
-      if (!settled) {
-        settled = true;
-        try {
-          child.kill();
-        } catch {
-          // Ignora
-        }
-        reject(new Error("Tempo esgotado aguardando a URL do Cloudflare Quick Tunnel (45s)."));
-      }
-    }, 45000);
-
-    const handleLine = (chunk) => {
-      const text = chunk.toString("utf8");
-      for (const line of text.split(/\r?\n/)) {
-        if (!line.trim()) continue;
-        recentLogs.push(line.trim());
-        if (recentLogs.length > 8) recentLogs.shift();
-        const match = line.match(re);
-        if (match && !settled) {
-          settled = true;
-          clearTimeout(timer);
-          resolve({ child, url: match[0] });
-        }
-      }
-    };
-
-    child.stdout.on("data", handleLine);
-    child.stderr.on("data", handleLine);
-
-    child.on("error", (err) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        reject(new Error(`Falha ao iniciar cloudflared: ${err.message}`));
-      }
-    });
-
-    child.on("exit", (code) => {
-      if (!settled) {
-        settled = true;
-        clearTimeout(timer);
-        const tail = recentLogs.join(" | ") || "(sem logs)";
-        reject(new Error(`cloudflared encerrou (código ${code}). Logs: ${tail}`));
-      }
-    });
+  ensureDir(DATA_DIR);
+  const logFd = fs.openSync(TUNNEL_LOG_PATH, "w");
+  const child = spawn(binPath, ["tunnel", "--url", `http://127.0.0.1:${port}`], {
+    detached: true,
+    stdio: ["ignore", logFd, logFd],
+    windowsHide: true,
   });
+  fs.closeSync(logFd);
+
+  let exited = null;
+  child.on("exit", (code) => {
+    exited = code;
+  });
+
+  const re = /https:\/\/[a-zA-Z0-9-]+\.trycloudflare\.com/;
+  const deadline = Date.now() + 45000;
+
+  while (Date.now() < deadline) {
+    try {
+      const content = fs.readFileSync(TUNNEL_LOG_PATH, "utf8");
+      const match = content.match(re);
+      if (match) {
+        return { child, url: match[0] };
+      }
+    } catch {
+      // Aguarda criação do log
+    }
+    if (exited !== null) {
+      throw new Error(`cloudflared encerrou (código ${exited}). Logs: ${readTailLines(TUNNEL_LOG_PATH)}`);
+    }
+    await sleep(400);
+  }
+
+  try {
+    child.kill();
+  } catch {
+    // Ignora
+  }
+  throw new Error(`Tempo esgotado aguardando URL do Cloudflare Quick Tunnel (45s). Logs: ${readTailLines(TUNNEL_LOG_PATH)}`);
 }
 
 async function startNgrokTunnel(binPath, port, authtoken, domain) {
@@ -433,28 +801,21 @@ async function startNgrokTunnel(binPath, port, authtoken, domain) {
     );
   }
 
+  ensureDir(DATA_DIR);
   const args = ["http", String(port), "--authtoken", authtoken.trim()];
   if (domain && domain.trim()) {
     args.push("--domain", domain.trim());
   }
 
+  const logFd = fs.openSync(TUNNEL_LOG_PATH, "w");
   const child = spawn(binPath, args, {
-    stdio: ["ignore", "pipe", "pipe"],
+    detached: true,
+    stdio: ["ignore", logFd, logFd],
     windowsHide: true,
   });
+  fs.closeSync(logFd);
 
-  const recentLogs = [];
   let exited = null;
-
-  const collectLogs = (chunk) => {
-    for (const line of chunk.toString("utf8").split(/\r?\n/)) {
-      if (!line.trim()) continue;
-      recentLogs.push(line.trim());
-      if (recentLogs.length > 8) recentLogs.shift();
-    }
-  };
-  child.stdout.on("data", collectLogs);
-  child.stderr.on("data", collectLogs);
   child.on("exit", (code) => {
     exited = code;
   });
@@ -462,8 +823,7 @@ async function startNgrokTunnel(binPath, port, authtoken, domain) {
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
     if (exited !== null) {
-      const tail = recentLogs.join(" | ") || "(sem logs)";
-      throw new Error(`ngrok encerrou (código ${exited}). Logs: ${tail}`);
+      throw new Error(`ngrok encerrou (código ${exited}). Logs: ${readTailLines(TUNNEL_LOG_PATH)}`);
     }
     try {
       const res = await fetch("http://127.0.0.1:4040/api/tunnels");
@@ -487,23 +847,30 @@ async function startNgrokTunnel(binPath, port, authtoken, domain) {
   } catch {
     // Ignora
   }
-  const tail = recentLogs.join(" | ") || "(sem logs)";
-  throw new Error(`Tempo esgotado aguardando URL do ngrok (30s). Logs: ${tail}`);
+  throw new Error(`Tempo esgotado aguardando URL do ngrok (30s). Logs: ${readTailLines(TUNNEL_LOG_PATH)}`);
 }
 
-function stopSavedTunnel() {
+function stopSavedConnection() {
   const state = loadState();
-  if (state.tunnel_pid && isPidAlive(state.tunnel_pid)) {
-    try {
-      process.kill(state.tunnel_pid);
-      clearState();
-      return { stopped: true, pid: state.tunnel_pid };
-    } catch (err) {
-      return { stopped: false, error: err.message };
+  const stopped = [];
+  const errors = [];
+
+  for (const [label, pid] of [
+    ["túnel", state.tunnel_pid],
+    ["servidor local", state.server_pid],
+  ]) {
+    if (pid && isPidAlive(pid)) {
+      try {
+        process.kill(pid);
+        stopped.push(`${label} (PID ${pid})`);
+      } catch (err) {
+        errors.push(`${label}: ${err.message}`);
+      }
     }
   }
+
   clearState();
-  return { stopped: false, pid: null };
+  return { stopped, errors };
 }
 
 function buildClientConfigs(publicUrl, token) {
@@ -583,6 +950,8 @@ function parseArgs(argv) {
     else if (arg.startsWith("--authtoken=")) flags.authtoken = arg.slice(12);
     else if (arg === "--domain" && i + 1 < argv.length) flags.domain = argv[++i];
     else if (arg.startsWith("--domain=")) flags.domain = arg.slice(9);
+    else if (arg === "--token" && i + 1 < argv.length) flags.token = argv[++i];
+    else if (arg.startsWith("--token=")) flags.token = arg.slice(8);
     else if (arg.startsWith("-")) throw new Error(`Opção desconhecida: ${arg}`);
     else positional.push(arg);
   }
@@ -697,36 +1066,36 @@ async function startConnection(flags, { stayForeground = true } = {}) {
   }
   const localUrl = `http://127.0.0.1:${port}`;
 
-  // 1. Verifica se o servidor local já está no ar
+  // Garante que existe um token salvo
+  if (!cfg.token) {
+    cfg.token = generateToken();
+    saveConfig(cfg);
+    process.stdout.write(`${c.cyan("→")} Token gerado automaticamente: ${maskToken(cfg.token)}\n`);
+  }
+
+  // 1. Verifica se já há um servidor local respondendo; se não, inicia o servidor embutido da CLI
+  let serverPid = null;
   let health = await checkHealth(localUrl, 1500);
   if (health) {
     process.stdout.write(`${c.green("✓")} Servidor local já está online em ${localUrl}\n`);
   } else {
-    const appPath = findDesktopApp();
-    if (appPath) {
-      process.stdout.write(`${c.cyan("→")} Abrindo aplicativo Spark Bridge (${appPath})...\n`);
-      launchDesktopApp(appPath);
-      process.stdout.write(`${c.dim("  Aguardando o servidor local iniciar em " + localUrl + "...")}\n`);
-      health = await waitForHealth(localUrl, 24, 500);
-      if (health) {
-        process.stdout.write(`${c.green("✓")} Servidor local online!\n`);
-      } else {
-        process.stdout.write(
-          `${c.yellow("!")} O app foi aberto, mas a porta ${port} ainda não respondeu.\n` +
-            `  Clique em "Iniciar Conexão" na janela do app ou tente novamente.\n`
-        );
-      }
-    } else {
-      process.stdout.write(
-        `${c.yellow("!")} Nenhum servidor Spark Bridge respondendo em ${localUrl}.\n` +
-          `  Baixe/instale o app desktop em: ${RELEASES_URL}\n`
-      );
-    }
+    process.stdout.write(`${c.cyan("→")} Iniciando servidor local em ${localUrl}...\n`);
+    const srv = await startLocalServerProcess(port, cfg.token);
+    serverPid = srv.pid;
+    health = srv.health;
+    process.stdout.write(`${c.green("✓")} Servidor local online em ${localUrl} (PID ${serverPid})\n`);
   }
 
   if (flags.noTunnel) {
-    if (!health) {
-      process.exitCode = 1;
+    if (serverPid) {
+      saveState({
+        server_pid: serverPid,
+        tunnel_pid: null,
+        provider: cfg.provider,
+        port,
+        public_url: null,
+        started_at: new Date().toISOString(),
+      });
     }
     return;
   }
@@ -735,8 +1104,15 @@ async function startConnection(flags, { stayForeground = true } = {}) {
   const prevState = loadState();
   if (prevState.tunnel_pid && isPidAlive(prevState.tunnel_pid)) {
     process.stdout.write(`${c.dim(`  Encerrando túnel anterior (PID ${prevState.tunnel_pid})...`)}\n`);
-    stopSavedTunnel();
+    try {
+      process.kill(prevState.tunnel_pid);
+    } catch {
+      // Ignora
+    }
     await sleep(400);
+  }
+  if (!serverPid && prevState.server_pid && isPidAlive(prevState.server_pid)) {
+    serverPid = prevState.server_pid;
   }
 
   // 3. Garante o binário do provedor e abre o túnel
@@ -752,6 +1128,7 @@ async function startConnection(flags, { stayForeground = true } = {}) {
       : await startCloudflaredTunnel(binPath, port);
 
   saveState({
+    server_pid: serverPid,
     tunnel_pid: child.pid,
     provider,
     port,
@@ -759,48 +1136,37 @@ async function startConnection(flags, { stayForeground = true } = {}) {
     started_at: new Date().toISOString(),
   });
 
-  if (health) {
-    process.stdout.write(`${c.dim("  Verificando endpoint público /health...")}\n`);
-    const pubHealth = await waitForHealth(publicUrl, 16, 500);
-    if (pubHealth) {
-      process.stdout.write(`${c.green("✓")} Conexão online e verificada!\n`);
-    } else {
-      process.stdout.write(
-        `${c.yellow("!")} Túnel criado, mas o endpoint público ainda não respondeu /health.\n`
-      );
-    }
+  process.stdout.write(`${c.dim("  Verificando endpoint público /health...")}\n`);
+  const pubHealth = await waitForHealth(publicUrl, 16, 500);
+  if (pubHealth) {
+    process.stdout.write(`${c.green("✓")} Conexão online e verificada!\n`);
+  } else {
+    process.stdout.write(
+      `${c.yellow("!")} Túnel criado, mas o endpoint público ainda não respondeu /health.\n`
+    );
   }
 
   process.stdout.write("\n");
+  process.stdout.write(`  ${c.bold("Local:")}        ${c.green(localUrl)}\n`);
   process.stdout.write(`  ${c.bold("URL pública:")}  ${c.cyan(publicUrl)}\n`);
-  if (cfg.token) {
-    process.stdout.write(`  ${c.bold("URL MCP:")}      ${c.cyan(`${publicUrl}/mcp?token=${cfg.token}`)}\n`);
-  } else {
-    process.stdout.write(
-      `  ${c.dim("Dica: salve o token do app com")} spark-bridge token set <sb_...> ${c.dim("para gerar a URL MCP completa.")}\n`
-    );
-  }
-  process.stdout.write(`  ${c.dim(`PID do túnel: ${child.pid}`)}\n\n`);
+  process.stdout.write(`  ${c.bold("URL MCP:")}      ${c.cyan(`${publicUrl}/mcp?token=${cfg.token}`)}\n`);
+  process.stdout.write(`  ${c.dim(`PID túnel: ${child.pid}${serverPid ? ` · PID servidor: ${serverPid}` : ""}`)}\n`);
+  process.stdout.write(`  ${c.dim(`Logs: ${TUNNEL_LOG_PATH}`)}\n\n`);
 
   if (flags.detach || !stayForeground) {
     child.unref();
     process.stdout.write(
-      `${c.green("✓")} Túnel mantido em segundo plano. Use ${c.bold("spark-bridge stop")} para encerrar.\n`
+      `${c.green("✓")} Servidor e túnel mantidos em segundo plano. Use ${c.bold("spark-bridge stop")} para encerrar.\n`
     );
     return;
   }
 
-  process.stdout.write(`${c.dim("Pressione Ctrl+C para encerrar o túnel.")}\n`);
+  process.stdout.write(`${c.dim("Pressione Ctrl+C para encerrar a conexão.")}\n`);
 
   await new Promise((resolve) => {
     const cleanup = () => {
-      process.stdout.write(`\n${c.dim("Encerrando túnel...")}\n`);
-      try {
-        child.kill();
-      } catch {
-        // Ignora
-      }
-      clearState();
+      process.stdout.write(`\n${c.dim("Encerrando conexão...")}\n`);
+      stopSavedConnection();
       resolve();
     };
     process.once("SIGINT", cleanup);
@@ -961,14 +1327,20 @@ async function executeCommand(flags, positional) {
       await startConnection(flags, { stayForeground: !flags.detach });
       return;
 
+    case "__server": {
+      const port = Number(flags.port || DEFAULT_PORT);
+      await runLocalServer(port, flags.token || "");
+      return;
+    }
+
     case "stop": {
-      const res = stopSavedTunnel();
-      if (res.stopped) {
-        process.stdout.write(`${c.green("✓")} Túnel encerrado (PID ${res.pid}).\n`);
-      } else if (res.error) {
-        throw new Error(`Não foi possível encerrar o túnel: ${res.error}`);
+      const res = stopSavedConnection();
+      if (res.stopped.length > 0) {
+        process.stdout.write(`${c.green("✓")} Encerrado: ${res.stopped.join(", ")}.\n`);
+      } else if (res.errors.length > 0) {
+        throw new Error(`Falha ao encerrar: ${res.errors.join("; ")}`);
       } else {
-        process.stdout.write(`${c.dim("Nenhum túnel ativo iniciado pela CLI.")}\n`);
+        process.stdout.write(`${c.dim("Nenhuma conexão ativa iniciada pela CLI.")}\n`);
       }
       return;
     }
