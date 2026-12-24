@@ -377,10 +377,10 @@ O repositório também inclui uma CLI em Node.js (sem dependências externas de 
 
 ```bash
 # Uso direto via npx
-npx spark-bridge --help
+npx spark-bridge-cli --help
 
 # Ou instalação global
-npm install -g spark-bridge
+npm install -g spark-bridge-cli
 ```
 
 ### Exemplos
