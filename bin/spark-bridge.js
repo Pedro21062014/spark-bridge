@@ -4,11 +4,54 @@
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
+const readline = require("node:readline");
 
 const PKG = require("../package.json");
 const CONFIG_DIR = path.join(os.homedir(), ".spark-bridge");
 const CONFIG_PATH = path.join(CONFIG_DIR, "cli.json");
 const DEFAULT_URL = "http://127.0.0.1:4891";
+
+function useColor() {
+  return Boolean(process.stdout.isTTY) && !process.env.NO_COLOR;
+}
+
+function paint(code, text) {
+  return useColor() ? `\x1b[${code}m${text}\x1b[0m` : text;
+}
+
+const c = {
+  yellow: (t) => paint("1;33", t),
+  cyan: (t) => paint("1;36", t),
+  green: (t) => paint("1;32", t),
+  red: (t) => paint("1;31", t),
+  dim: (t) => paint("2", t),
+  bold: (t) => paint("1", t),
+};
+
+function getBanner() {
+  const bolt = [
+    "      ▄▄▄▄   ",
+    "    ▄█████   ",
+    "  ▄█████▀    ",
+    " ████████▄▄  ",
+    "     ▀█████▀ ",
+    "     ▄███▀   ",
+    "    ▄██▀     ",
+    "    ▀        ",
+  ];
+  return [
+    "",
+    `${c.yellow(bolt[0])}`,
+    `${c.yellow(bolt[1])}`,
+    `${c.yellow(bolt[2])} ${c.cyan("Spark Bridge CLI")} ${c.dim(`v${PKG.version}`)}`,
+    `${c.yellow(bolt[3])} ${c.dim("Ponte PC para agentes de IA (REST & MCP)")}`,
+    `${c.yellow(bolt[4])}`,
+    `${c.yellow(bolt[5])}`,
+    `${c.yellow(bolt[6])}`,
+    `${c.yellow(bolt[7])}`,
+    "",
+  ].join("\n");
+}
 
 function loadConfig() {
   try {
@@ -138,10 +181,9 @@ function parseGlobalArgs(argv) {
 }
 
 function getHelpText() {
-  return `Spark Bridge CLI v${PKG.version}
-Controle remoto de computador e MCP via Spark Bridge.
-
+  return `${getBanner()}
 Uso:
+  spark-bridge                       Abre o menu interativo no terminal
   spark-bridge [opções] <comando> [argumentos]
 
 Opções globais:
@@ -326,6 +368,145 @@ function printJson(data) {
   process.stdout.write(JSON.stringify(data, null, 2) + "\n");
 }
 
+function createPrompter() {
+  const rl = readline.createInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  let closed = false;
+  rl.on("close", () => {
+    closed = true;
+  });
+  const ask = (question) =>
+    new Promise((resolve) => {
+      if (closed) return resolve(null);
+      rl.question(question, (answer) => resolve(answer));
+    });
+  return { rl, ask, isClosed: () => closed };
+}
+
+function getEffectiveCtx(flags) {
+  const saved = loadConfig();
+  const rawUrl = flags.url || process.env.SPARK_BRIDGE_URL || saved.url || DEFAULT_URL;
+  const rawToken = flags.token || process.env.SPARK_BRIDGE_TOKEN || saved.token || "";
+  return { saved, ctx: normalizeUrlAndToken(rawUrl, rawToken) };
+}
+
+async function runInteractiveMenu(flags) {
+  const { rl, ask, isClosed } = createPrompter();
+
+  const onSigint = () => {
+    process.stdout.write(`\n${c.dim("Até mais!")}\n`);
+    rl.close();
+    process.exit(0);
+  };
+  process.on("SIGINT", onSigint);
+
+  try {
+    while (!isClosed()) {
+      const { ctx } = getEffectiveCtx(flags);
+      process.stdout.write(getBanner());
+      process.stdout.write(`${c.dim("  URL:   ")} ${ctx.baseUrl}\n`);
+      process.stdout.write(`${c.dim("  Token: ")} ${ctx.token ? c.green(maskToken(ctx.token)) : c.yellow("(não definido)")}\n\n`);
+
+      process.stdout.write(`${c.bold("  Escolha uma opção:")}\n`);
+      process.stdout.write(`  ${c.cyan("1")}) Configurar conexão (URL / Token)\n`);
+      process.stdout.write(`  ${c.cyan("2")}) Verificar status ${c.dim("(health)")}\n`);
+      process.stdout.write(`  ${c.cyan("3")}) Testar conexão MCP ${c.dim("(mcp test)")}\n`);
+      process.stdout.write(`  ${c.cyan("4")}) Listar ferramentas MCP ${c.dim("(mcp tools)")}\n`);
+      process.stdout.write(`  ${c.cyan("5")}) Ver monitores ${c.dim("(info)")}\n`);
+      process.stdout.write(`  ${c.cyan("6")}) Capturar tela ${c.dim("(screen)")}\n`);
+      process.stdout.write(`  ${c.cyan("7")}) Executar comando no terminal ${c.dim("(exec)")}\n`);
+      process.stdout.write(`  ${c.cyan("8")}) Área de transferência ${c.dim("(clipboard)")}\n`);
+      process.stdout.write(`  ${c.cyan("9")}) Abrir URL no navegador remoto ${c.dim("(open)")}\n`);
+      process.stdout.write(`  ${c.cyan("10")}) Ver ajuda completa ${c.dim("(help)")}\n`);
+      process.stdout.write(`  ${c.cyan("0")}) Sair\n\n`);
+
+      const choice = await ask(c.bold("  Opção [0-10]: "));
+      if (choice === null) break;
+      const trimmed = choice.trim();
+
+      if (trimmed === "0" || trimmed.toLowerCase() === "q" || trimmed.toLowerCase() === "sair") {
+        process.stdout.write(`${c.dim("Até mais!")}\n`);
+        break;
+      }
+
+      process.stdout.write("\n");
+      try {
+        switch (trimmed) {
+          case "1": {
+            const urlIn = await ask("  URL (aceita .../mcp?token=sb_...): ");
+            if (urlIn === null) break;
+            const tokIn = await ask("  Token (deixe vazio se já estiver na URL ou para manter): ");
+            if (tokIn === null) break;
+            const nextFlags = { ...flags };
+            if (urlIn.trim()) nextFlags.url = urlIn.trim();
+            if (tokIn.trim()) nextFlags.token = tokIn.trim();
+            await executeCommand(nextFlags, ["config", "set"]);
+            break;
+          }
+          case "2":
+            await executeCommand(flags, ["health"]);
+            break;
+          case "3":
+            await executeCommand(flags, ["mcp", "test"]);
+            break;
+          case "4":
+            await executeCommand(flags, ["mcp", "tools"]);
+            break;
+          case "5":
+            await executeCommand(flags, ["info"]);
+            break;
+          case "6": {
+            const outIn = await ask("  Salvar em (Enter para screenshot.jpg): ");
+            if (outIn === null) break;
+            const nextFlags = outIn.trim() ? { ...flags, out: outIn.trim() } : flags;
+            await executeCommand(nextFlags, ["screen"]);
+            break;
+          }
+          case "7": {
+            const cmdIn = await ask("  Comando: ");
+            if (cmdIn === null || !cmdIn.trim()) break;
+            await executeCommand(flags, ["exec", cmdIn.trim()]);
+            break;
+          }
+          case "8": {
+            const actionIn = await ask("  [r] Ler ou [w] Escrever (Enter = ler): ");
+            if (actionIn === null) break;
+            if (actionIn.trim().toLowerCase() === "w") {
+              const textIn = await ask("  Texto para copiar: ");
+              if (textIn === null) break;
+              await executeCommand(flags, ["clipboard", "write", textIn]);
+            } else {
+              await executeCommand(flags, ["clipboard", "read"]);
+            }
+            break;
+          }
+          case "9": {
+            const openUrlIn = await ask("  URL http(s): ");
+            if (openUrlIn === null || !openUrlIn.trim()) break;
+            await executeCommand(flags, ["open", openUrlIn.trim()]);
+            break;
+          }
+          case "10":
+            process.stdout.write(getHelpText());
+            break;
+          default:
+            process.stdout.write(`${c.yellow("Opção inválida.")} Digite um número de 0 a 10.\n`);
+        }
+      } catch (err) {
+        process.stderr.write(`${c.red("Erro:")} ${err.message}\n`);
+      }
+
+      if (isClosed()) break;
+      await ask(c.dim("\nPressione Enter para voltar ao menu..."));
+    }
+  } finally {
+    process.removeListener("SIGINT", onSigint);
+    rl.close();
+  }
+}
+
 async function run() {
   const { flags, positional } = parseGlobalArgs(process.argv.slice(2));
 
@@ -334,15 +515,25 @@ async function run() {
     return;
   }
 
-  if (flags.help || positional.length === 0) {
+  if (flags.help) {
     process.stdout.write(getHelpText());
     return;
   }
 
-  const saved = loadConfig();
-  const rawUrl = flags.url || process.env.SPARK_BRIDGE_URL || saved.url || DEFAULT_URL;
-  const rawToken = flags.token || process.env.SPARK_BRIDGE_TOKEN || saved.token || "";
-  const ctx = normalizeUrlAndToken(rawUrl, rawToken);
+  if (positional.length === 0) {
+    if (process.stdin.isTTY && process.stdout.isTTY) {
+      await runInteractiveMenu(flags);
+      return;
+    }
+    process.stdout.write(getHelpText());
+    return;
+  }
+
+  await executeCommand(flags, positional);
+}
+
+async function executeCommand(flags, positional) {
+  const { saved, ctx } = getEffectiveCtx(flags);
 
   const [cmd, sub, ...rest] = positional;
 

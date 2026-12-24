@@ -1,6 +1,6 @@
 {
   "name": "spark-bridge-cli",
-  "version": "0.22.4",
+  "version": "0.22.5",
   "description": "Lightweight PC bridge for AI agents (screen, input, terminal) with free public tunnel and CLI",
   "bin": {
     "spark-bridge": "bin/spark-bridge.js"
